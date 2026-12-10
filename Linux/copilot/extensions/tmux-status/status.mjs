@@ -8,11 +8,14 @@ const STATUS_OPTIONS = [
     "@copilot_state",
     "@copilot_status",
     "@copilot_status_until",
+    "@copilot_schedule_until",
     "@copilot_status_owner",
 ];
 
 export const FRAME_INTERVAL_MS = 200;
 export const LEASE_SECONDS = 5;
+export const SCHEDULE_HEARTBEAT_MS = 5000;
+export const SCHEDULE_LEASE_SECONDS = 15;
 export const SPINNER_FRAMES = [
     "\u280b", "\u2819", "\u2839", "\u2838", "\u283c",
     "\u2834", "\u2826", "\u2827", "\u2807", "\u280f",
@@ -32,6 +35,11 @@ export const EVENT_TYPES = [
     "elicitation.completed",
     "user_input.requested",
     "user_input.completed",
+];
+export const SCHEDULE_EVENT_TYPES = [
+    "session.schedule_created",
+    "session.schedule_cancelled",
+    "session.schedule_rearmed",
 ];
 
 export function indicator(state, frame = 0) {
@@ -198,11 +206,12 @@ export class TmuxStatus {
         }
     }
 
-    async publish(state, frame, until) {
+    async publish(state, frame, until, scheduleUntil = 0) {
         const values = {
             "@copilot_state": state,
             "@copilot_status": indicator(state, frame),
             "@copilot_status_until": String(until),
+            "@copilot_schedule_until": String(scheduleUntil),
         };
         await this.guarded(Object.entries(values).map(([name, value]) => [
             "set-option", "-p", "-t", this.paneId, name, value,
@@ -237,6 +246,7 @@ export class StatusController {
         this.timers = timers;
         this.now = now;
         this.tracker = new StatusTracker();
+        this.hasRecurringSchedule = false;
         this.frame = 0;
         this.queue = Promise.resolve();
         this.renderQueued = false;
@@ -247,7 +257,7 @@ export class StatusController {
 
     async start() {
         await this.tmux.claim();
-        await this.tmux.publish("idle", 0, 0);
+        await this.tmux.publish("idle", 0, 0, 0);
     }
 
     clearTimer() {
@@ -260,7 +270,8 @@ export class StatusController {
     updateTimer() {
         const interval = this.retrying ? 1000
             : this.tracker.state === "running" ? FRAME_INTERVAL_MS
-            : this.tracker.state === "waiting" ? 1000 : undefined;
+            : this.tracker.state === "waiting" ? 1000
+            : this.hasRecurringSchedule ? SCHEDULE_HEARTBEAT_MS : undefined;
         if (interval === this.interval) {
             return;
         }
@@ -295,6 +306,15 @@ export class StatusController {
         }
     }
 
+    setRecurringSchedule(enabled) {
+        if (this.closed || this.hasRecurringSchedule === enabled) {
+            return;
+        }
+        this.hasRecurringSchedule = enabled;
+        this.updateTimer();
+        this.render();
+    }
+
     render() {
         if (this.closed || this.renderQueued) {
             return;
@@ -308,7 +328,9 @@ export class StatusController {
             const state = this.tracker.state;
             const until = ["running", "waiting"].includes(state)
                 ? Math.floor(this.now() / 1000) + LEASE_SECONDS : 0;
-            await this.tmux.publish(state, this.frame, until);
+            const scheduleUntil = this.hasRecurringSchedule
+                ? Math.floor(this.now() / 1000) + SCHEDULE_LEASE_SECONDS : 0;
+            await this.tmux.publish(state, this.frame, until, scheduleUntil);
             if (!this.closed && this.bells) {
                 const bells = this.bells;
                 await this.tmux.ring();

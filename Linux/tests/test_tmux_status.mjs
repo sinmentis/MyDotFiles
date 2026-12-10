@@ -11,6 +11,8 @@ import { loadJoinSession } from "../copilot/extensions/tmux-status/sdk.mjs";
 import {
     FRAME_INTERVAL_MS,
     LEASE_SECONDS,
+    SCHEDULE_HEARTBEAT_MS,
+    SCHEDULE_LEASE_SECONDS,
     SPINNER_FRAMES,
     StatusController,
     StatusTracker,
@@ -149,7 +151,9 @@ function controllerFixture() {
     let cleared = 0;
     const adapter = {
         async claim() {},
-        async publish(state, frame, until) { frames.push({ state, frame, until }); },
+        async publish(state, frame, until, scheduleUntil) {
+            frames.push({ state, frame, until, scheduleUntil });
+        },
         async ring() { bells.push(true); },
         async clear() { cleared += 1; },
     };
@@ -204,6 +208,25 @@ test("waiting uses a heartbeat instead of a spinner", async () => {
     fixture.controller.handle(event("user_input.completed", { requestId: "question" }));
     await fixture.controller.queue;
     assert.equal([...fixture.scheduled.values()][0].interval, 200);
+    await fixture.controller.stop();
+});
+
+test("recurring schedules stay visible while idle and heartbeat their lease", async () => {
+    const fixture = controllerFixture();
+    await fixture.controller.start();
+    fixture.controller.setRecurringSchedule(true);
+    await fixture.controller.queue;
+    assert.equal(fixture.frames.at(-1).state, "idle");
+    assert.equal(fixture.frames.at(-1).scheduleUntil, 100 + SCHEDULE_LEASE_SECONDS);
+    const [{ callback, interval }] = fixture.scheduled.values();
+    assert.equal(interval, SCHEDULE_HEARTBEAT_MS);
+    callback();
+    await fixture.controller.queue;
+    assert.equal(fixture.frames.at(-1).scheduleUntil, 100 + SCHEDULE_LEASE_SECONDS);
+    fixture.controller.setRecurringSchedule(false);
+    await fixture.controller.queue;
+    assert.equal(fixture.frames.at(-1).scheduleUntil, 0);
+    assert.equal(fixture.scheduled.size, 0);
     await fixture.controller.stop();
 });
 
@@ -389,6 +412,14 @@ test("real tmux renders separated colored tabs while preserving indices, names, 
         };
         assert.equal(await label(), originalText);
         assert.match(await tmux("display-message", "-p", "#{T:@copilot_status_clock}"), /^\d+$/);
+        controller.setRecurringSchedule(true);
+        await controller.queue;
+        assert.ok((await label()).startsWith(`${indexPrefix}\u{1f501} `));
+        await adapter.publish("idle", 0, 0, Math.floor(Date.now() / 1000) - 1);
+        assert.ok(!(await label()).includes("\u{1f501}"));
+        controller.setRecurringSchedule(false);
+        await controller.queue;
+        assert.equal(await label(), originalText);
         controller.handle(event("assistant.turn_start"));
         await controller.queue;
         assert.match(await label(), /^\d+:\u{1f914} [\u2800-\u28ff] /u);
